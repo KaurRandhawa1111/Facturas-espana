@@ -1,0 +1,2 @@
+from features.facturas_espana_app import run_facturas_espana
+run_facturas_espana()

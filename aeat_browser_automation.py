@@ -1,0 +1,2 @@
+from features.aeat_browser_automation import run_aeat_browser_automation
+run_aeat_browser_automation()

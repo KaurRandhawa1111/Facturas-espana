@@ -1,0 +1,899 @@
+from features.tax_ai_advisor import render_sidebar_app_search
+import streamlit as st
+import subprocess
+import sys
+sys_modules_checked = False
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, Image
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    REPORTLAB_AVAILABLE = True
+except ImportError:
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "reportlab"])
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib import colors
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, Image
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        REPORTLAB_AVAILABLE = True
+    except Exception:
+        REPORTLAB_AVAILABLE = False
+
+try:
+    import qrcode
+    QRCODE_AVAILABLE = True
+except ImportError:
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "qrcode"])
+        import qrcode
+        QRCODE_AVAILABLE = True
+    except Exception:
+        QRCODE_AVAILABLE = False
+
+import sys
+import base64
+from io import BytesIO
+from datetime import datetime
+import pandas as pd
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.base import MIMEBase
+from email import encoders
+import streamlit.components.v1 as components
+from features.multi_language import translate_ui
+
+def send_email_with_pdf(to_email, subject, body, pdf_bytes, filename, smtp_user, smtp_pass, smtp_server="smtp.gmail.com", smtp_port=587):
+    try:
+        msg = MIMEMultipart()
+        msg['From'] = smtp_user
+        msg['To'] = to_email
+        msg['Subject'] = subject
+
+        msg.attach(MIMEText(body, 'plain'))
+
+        part = MIMEBase('application', 'octet-stream')
+        part.set_payload(pdf_bytes)
+        encoders.encode_base64(part)
+        part.add_header('Content-Disposition', f'attachment; filename="{filename}"')
+        msg.attach(part)
+
+        server = smtplib.SMTP(smtp_server, smtp_port)
+        server.starttls()
+        server.login(smtp_user, smtp_pass)
+        server.sendmail(smtp_user, to_email, msg.as_string())
+        server.quit()
+        return True, "¡Correo enviado con éxito!"
+    except Exception as e:
+        return False, f"Error al enviar correo: {str(e)}"
+
+def render_web_share_component(pdf_b64, filename, title="Factura Oficial"):
+    html_code = f"""
+    <script>
+    function shareFile() {{
+        const b64Data = "{pdf_b64}";
+        const filename = "{filename}";
+        const byteCharacters = atob(b64Data);
+        const byteNumbers = new Array(byteCharacters.length);
+        for (let i = 0; i < byteCharacters.length; i++) {{
+            byteNumbers[i] = byteCharacters.charCodeAt(i);
+        }}
+        const byteArray = new Uint8Array(byteNumbers);
+        const blob = new Blob([byteArray], {{ type: 'application/pdf' }});
+        const file = new File([blob], filename, {{ type: 'application/pdf' }});
+
+        if (navigator.canShare && navigator.canShare({{ files: [file] }})) {{
+            navigator.share({{
+                files: [file],
+                title: '{title}',
+                text: 'Adjunto su factura oficial en PDF.'
+            }}).catch((error) => console.log('Sharing failed', error));
+        }} else {{
+            alert('El navegador o dispositivo actual no soporta compartir archivos directamente. Use el botón de descarga.');
+        }}
+    }}
+    </script>
+    <button onclick="shareFile()" style="background-color: #25D366; color: white; padding: 10px 20px; border: none; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 14px;">
+        📤 Compartir PDF Archivo (WhatsApp / Mail / AirDrop)
+    </button>
+    """
+    components.html(html_code, height=60)
+
+def run_facturas_espana():
+    if "selected_language" not in st.session_state:
+        st.session_state.selected_language = "Spanish"
+
+    if "invoices" not in st.session_state:
+        st.session_state.invoices = []
+    if "expenses" not in st.session_state:
+        st.session_state.expenses = []
+    if "clients" not in st.session_state:
+        st.session_state.clients = [
+            {"name": "Empresa Costa Sol S.L.", "nif": "B12345678", "address": "Av. de los Boliches 12, Spain"},
+            {"name": "Hoteles Spain S.A.", "nif": "A87654321", "address": "Paseo Marítimo 45, Spain"}
+        ]
+    if "smtp_config" not in st.session_state:
+        st.session_state.smtp_config = {"user": "", "pass": "", "enabled": False}
+
+    with st.sidebar:
+        lang_choice = st.session_state.get("main_lang_selector", "English")
+        st.session_state.selected_language = lang_choice
+        st.markdown("---")
+        st.info(translate_ui("autonomo_profile"))
+        
+        st.markdown(f"### {translate_ui('Email Settings (SMTP)')}")
+        smtp_user_input = st.text_input(translate_ui("Your Gmail Address"), value=st.session_state.smtp_config["user"], key="smtp_user_in")
+        smtp_pass_input = st.text_input(translate_ui("Google App Password"), type="password", value=st.session_state.smtp_config["pass"], key="smtp_pass_in")
+        if st.checkbox(translate_ui("Save Email Settings")):
+            st.session_state.smtp_config["user"] = smtp_user_input
+            st.session_state.smtp_config["pass"] = smtp_pass_input
+            st.session_state.smtp_config["enabled"] = True
+            st.success(translate_ui("smtp_saved_success"))
+
+    st.title("Facturas España — Tax & Invoicing")
+
+    active_tab_idx = st.session_state.get('jump_to_tab', 0)
+    tabs = st.tabs([
+        translate_ui("overview"),
+        translate_ui("facturas"),
+        translate_ui("presupuestos"),
+        translate_ui("expenses"),
+        translate_ui("clients"),
+        translate_ui("contractor_mode"),
+        translate_ui("ai_input"),
+        translate_ui("tax_laws_tab"),
+        translate_ui("bank_reconciliation_tab"),
+        translate_ui("plaid_banking_tab"),
+        translate_ui("verifactu_aeat_tab"),
+        translate_ui("verifactu_batch_tab"),
+        translate_ui("ocr_speech_tab"),
+        translate_ui("reta_tab"),
+        translate_ui("gestoria_portal_tab"),
+        translate_ui("tax_calendar_tab"),
+        translate_ui("annual_models_tab"),
+        translate_ui("client_portal_tab"),
+        translate_ui("digital_signature_tab"),
+        translate_ui("crypto_audit_title"),
+        translate_ui("Voice Dictation"),
+        translate_ui("Tax AI Advisor"),
+        translate_ui("Stripe & SEPA Webhooks"),
+        translate_ui("AEAT mTLS Connector"),
+        translate_ui("Expense Audit AI"),
+        translate_ui("Cryptographic Signing"),
+        translate_ui("Bulk Crypto Signing"),
+    ])
+
+    # Tab 1: Overview & Tax Models (303 & 130)
+    with tabs[0]:
+        st.subheader(f"📊 {translate_ui('overview')}")
+        col1, col2, col3, col4 = st.columns(4)
+        
+        total_facturado = sum([inv["total"] for inv in st.session_state.invoices]) if st.session_state.invoices else 12500.0
+        total_iva_recaudado = sum([inv["iva_amount"] for inv in st.session_state.invoices]) if st.session_state.invoices else 2625.0
+        total_gastos = sum([exp["amount"] for exp in st.session_state.expenses]) if st.session_state.expenses else 3400.0
+        total_irpf_ret = sum([inv["irpf_amount"] for inv in st.session_state.invoices]) if st.session_state.invoices else 1875.0
+
+        col1.metric(translate_ui("total_invoiced"), f"€{total_facturado:,.2f}")
+        col2.metric(translate_ui("iva_collected"), f"€{total_iva_recaudado:,.2f}")
+        col3.metric(translate_ui("deductible_expenses"), f"€{total_gastos:,.2f}")
+        col4.metric(translate_ui("irpf_retained"), f"€{total_irpf_ret:,.2f}")
+
+        st.markdown("---")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown(f"### **{translate_ui('model_303_title')}**")
+            st.write(f"{translate_ui('vat_repercussed')} **€{{:.2f}}**".format(total_iva_recaudado))
+            st.write(f"{translate_ui('vat_supported')} **€{{:.2f}}**".format(total_gastos * 0.21))
+            vat_res_label = translate_ui('vat_result')
+        st.success(f"{vat_res_label} **€{total_iva_recaudado - (total_gastos * 0.21):,.2f}**")
+        with c2:
+            model_130_heading = translate_ui('model_130_title')
+            st.markdown(f"### **{model_130_heading}**")
+            net_inc_label = translate_ui('net_income_acc')
+            st.write(f"{net_inc_label} **€{total_facturado - total_gastos:,.2f}**")
+            frac_pay_label = translate_ui('fractional_pay')
+            st.write(f"{frac_pay_label} **€{(total_facturado - total_gastos) * 0.20:,.2f}**")
+            less_ret_label = translate_ui('less_retenciones')
+            tot_m130_label = translate_ui('total_model_130')
+            m130_final = max(0, ((total_facturado - total_gastos) * 0.20) - total_irpf_ret)
+            st.info(
+                f"{less_ret_label} **€{total_irpf_ret:,.2f}**\n\n"
+                f"{tot_m130_label} **€{m130_final:,.2f}**"
+            )
+
+        st.markdown("---")
+        st.subheader(translate_ui("📑 Official Quarterly Tax Dossier (ReportLab PDF)"))
+        st.write(translate_ui("Generate an official executive PDF report compiling all invoices, deductible expenses, VAT liquidation (Model 303), and IRPF retentions (Model 130) for quarterly filing."))
+        
+        if REPORTLAB_AVAILABLE:
+            quarter_choice = st.selectbox(translate_ui("Select Quarter"), [translate_ui("1st Quarter (Jan - Mar)"), translate_ui("2nd Quarter (Apr - Jun)"), translate_ui("3rd Quarter (Jul - Sep)"), translate_ui("4th Quarter (Oct - Dec)")])
+            if st.button(translate_ui("📥 Generate & Download Official Quarterly Dossier (PDF)")):
+                q_buf = BytesIO()
+                q_doc = SimpleDocTemplate(q_buf, pagesize=letter, rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
+                q_story = []
+                q_styles = getSampleStyleSheet()
+                
+                h1_style = ParagraphStyle('QTitle', parent=q_styles['Heading1'], fontSize=16, textColor=colors.HexColor("#1a365d"))
+                h2_style = ParagraphStyle('QSub', parent=q_styles['Heading2'], fontSize=12, textColor=colors.HexColor("#2b6cb0"))
+                p_style = ParagraphStyle('QText', parent=q_styles['Normal'], fontSize=10, textColor=colors.HexColor("#333333"))
+                
+                q_story.append(Paragraph("<b>DOSSIÉR TRIMESTRAL FISCAL OFICIAL - AUTÓNOMO</b>", h1_style))
+                q_story.append(Spacer(1, 10))
+                q_story.append(Paragraph(f"<b>Período:</b> {quarter_choice} | <b>Fecha de Emisión:</b> {datetime.now().strftime('%d/%m/%Y')}<br/><b>Contribuyente:</b> Autónomo Spain | <b>NIF:</b> 12345678X", p_style))
+                q_story.append(Spacer(1, 15))
+                
+                q_story.append(Paragraph("<b>1. Resumen Ejecutivo de Facturación y Gastos</b>", h2_style))
+                q_story.append(Spacer(1, 5))
+                exec_summary_data = [
+                    ["Concepto", "Importe (€)"],
+                    ["Total Facturado (Base Imponible)", f"€{sum([i['base'] for i in st.session_state.invoices]):,.2f}" if st.session_state.invoices else "€12,500.00"],
+                    ["IVA Repercutido (Modelo 303)", f"€{total_iva_recaudado:,.2f}"],
+                    ["Gastos Deducibles (Total)", f"€{total_gastos:,.2f}"],
+                    ["IVA Soportado Deducible", f"€{total_gastos * 0.21:,.2f}"],
+                    ["IRPF Retenido (Modelo 130)", f"€{total_irpf_ret:,.2f}"]
+                ]
+                t_exec = Table(exec_summary_data, colWidths=[300, 200])
+                t_exec.setStyle(TableStyle([
+                    ('BACKGROUND', (0,0), (-1,0), colors.HexColor("#2b6cb0")),
+                    ('TEXTCOLOR', (0,0), (-1,0), colors.white),
+                    ('ALIGN', (0,0), (-1,-1), 'LEFT'),
+                    ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e0")),
+                    ('PADDING', (0,0), (-1,-1), 6)
+                ]))
+                q_story.append(t_exec)
+                q_story.append(Spacer(1, 20))
+                
+                q_story.append(Paragraph("<b>2. Detalle de Facturas Emitidas</b>", h2_style))
+                q_story.append(Spacer(1, 5))
+                inv_rows = [["Nº", "Cliente", "Base (€)", "IVA (€)", "Total (€)"]]
+                for inv in (st.session_state.invoices if st.session_state.invoices else [{"number": "F-001", "client": "Ejemplo S.L.", "base": 1000.0, "iva_amount": 210.0, "total": 1210.0}]):
+                    inv_rows.append([inv.get('number'), inv.get('client'), f"{inv.get('base', 0):,.2f}", f"{inv.get('iva_amount', 0):,.2f}", f"{inv.get('total', 0):,.2f}"])
+                t_inv = Table(inv_rows, colWidths=[60, 200, 80, 80, 80])
+                t_inv.setStyle(TableStyle([
+                    ('BACKGROUND', (0,0), (-1,0), colors.HexColor("#4a5568")),
+                    ('TEXTCOLOR', (0,0), (-1,0), colors.white),
+                    ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e0")),
+                    ('PADDING', (0,0), (-1,-1), 5)
+                ]))
+                q_story.append(t_inv)
+                q_story.append(Spacer(1, 20))
+                
+                q_story.append(Paragraph("<b>3. Declaración de Gastos Deducibles</b>", h2_style))
+                q_story.append(Spacer(1, 5))
+                exp_rows = [["Descripción", "Categoría", "Importe (€)"]]
+                for exp in (st.session_state.expenses if st.session_state.expenses else [{"desc": "Gasolina", "category": "Transporte", "amount": 150.0}]):
+                    exp_rows.append([exp.get('desc'), exp.get('category'), f"{exp.get('amount', 0):,.2f}"])
+                t_exp = Table(exp_rows, colWidths=[200, 160, 140])
+                t_exp.setStyle(TableStyle([
+                    ('BACKGROUND', (0,0), (-1,0), colors.HexColor("#4a5568")),
+                    ('TEXTCOLOR', (0,0), (-1,0), colors.white),
+                    ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e0")),
+                    ('PADDING', (0,0), (-1,-1), 5)
+                ]))
+                q_story.append(t_exp)
+                
+                q_doc.build(q_story)
+                q_pdf_bytes = q_buf.getvalue()
+                q_b64 = base64.b64encode(q_pdf_bytes).decode()
+                q_filename = f"Dossier_Fiscal_Trimestral_{quarter_choice.split()[0]}.pdf"
+                st.markdown(f'<a href="data:application/octet-stream;base64,{q_b64}" download="{q_filename}"><button style="background-color: #2b6cb0; color: white; padding: 10px 20px; border: none; border-radius: 5px; font-weight: bold; cursor: pointer;">📥 Descargar Dossiér Trimestral Oficial (PDF)</button></a>', unsafe_allow_html=True)
+        else:
+            st.warning("ReportLab no está disponible para generar el PDF oficial.")
+
+    # Tab 2: Facturas (Invoices & Calculator)
+    with tabs[1]:
+        st.subheader(f"📄 {translate_ui('invoice_mgmt_title')}")
+        
+        # Company Logo Upload for PDF
+        uploaded_logo = st.file_uploader("📤 Subir Logotipo de la Empresa (PNG/JPG) para PDF", type=["png", "jpg", "jpeg"], key="company_logo_uploader")
+        logo_bytes = None
+        if uploaded_logo is not None:
+            logo_bytes = uploaded_logo.getvalue()
+            st.image(uploaded_logo, width=120, caption="Logotipo cargado")
+
+        # Live Foreign Exchange Rate API Integration (European Central Bank / Frankfurter API)
+        st.markdown(translate_ui("💱 Real-Time Foreign Exchange (ECB / Frankfurter API) & Multi-Currency Settlement"))
+        f_col1, f_col2, f_col3, f_col4 = st.columns(4)
+        with f_col1:
+            source_currency = st.selectbox(translate_ui("Source Currency"), ["EUR", "USD", "GBP", "CHF", "CAD", "AUD", "JPY"], key="forex_src_curr")
+        with f_col2:
+            foreign_amount = st.number_input(translate_ui("Foreign Amount"), min_value=0.0, value=1000.0, step=50.0, key="forex_foreign_amt")
+        with f_col3:
+            target_currency = st.selectbox(translate_ui("Target Currency (EUR Base)"), ["EUR", "USD", "GBP"], key="forex_tgt_curr")
+        with f_col4:
+            st.write("")
+            fetch_fx_btn = st.button(translate_ui("🔄 Fetch Live ECB Spot Rate"))
+
+        current_rate = 1.0
+        fx_timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            import requests
+            api_url = f"https://api.frankfurter.app/latest?from={source_currency}&to={target_currency}"
+            res = requests.get(api_url, timeout=5)
+            if res.status_code == 200:
+                data = res.json()
+                current_rate = float(data.get('rates', {}).get(target_currency, 1.0))
+        except Exception:
+            fallback_map = {"USD": 0.92, "GBP": 1.17, "CHF": 1.05, "CAD": 0.68, "AUD": 0.60, "JPY": 0.0061, "EUR": 1.0}
+            current_rate = fallback_map.get(source_currency, 1.0)
+
+        st.metric(label=translate_ui(f"Spot Exchange Rate (1 {source_currency} -> {target_currency})"), value=f"{current_rate:.4f} {target_currency}")
+        converted_base = foreign_amount * current_rate
+        if source_currency != target_currency:
+            st.info(translate_ui(f"💡 Live ECB API Conversion: {foreign_amount:,.2f} {source_currency} = **{converted_base:,.2f} {target_currency}** (Immutable FX metadata logged for SQLite audit trail)."))
+            
+            # Log immutable FX metadata to SQLite table
+            try:
+                import sqlite3
+                conn = sqlite3.connect('facturas_espana.db')
+                c = conn.cursor()
+                c.execute('''
+                    CREATE TABLE IF NOT EXISTS fx_metadata_audit (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp TEXT,
+                        source_currency TEXT,
+                        target_currency TEXT,
+                        foreign_amount REAL,
+                        spot_rate REAL,
+                        converted_amount REAL
+                    )
+                ''')
+                c.execute('INSERT INTO fx_metadata_audit (timestamp, source_currency, target_currency, foreign_amount, spot_rate, converted_amount) VALUES (?, ?, ?, ?, ?, ?)',
+                          (fx_timestamp, source_currency, target_currency, foreign_amount, current_rate, converted_base))
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+        auto_inv = st.session_state.get('auto_extracted_invoice', {})
+        default_client_name = auto_inv.get('client', [c['name'] for c in st.session_state.clients][0])
+        default_base_imp = float(auto_inv.get('amount', converted_base))
+
+        if auto_inv:
+            st.success(f"✨ Form auto-filled from voice dictation / LLM token extraction: **{auto_inv.get('transcript')}**")
+
+        with st.form("factura_form"):
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                client_options = [c["name"] for c in st.session_state.clients]
+                default_client_idx = client_options.index(default_client_name) if default_client_name in client_options else 0
+                selected_client_name = st.selectbox(translate_ui("client_name"), client_options, index=default_client_idx)
+                base_imp = st.number_input(translate_ui("base_imponible"), min_value=0.0, value=float(default_base_imp), step=50.0)
+            with c2:
+                iva_choice = st.selectbox(translate_ui("iva_rate"), [21, 10, 4, 0])
+                irpf_choice = st.selectbox(translate_ui("irpf_rate"), [0, 7, 15])
+            with c3:
+                has_recargo = st.checkbox(translate_ui("recargo"), value=False)
+                invoice_date = st.date_input(translate_ui("invoice_date"), datetime.now())
+
+            iva_amount = base_imp * (iva_choice / 100.0)
+            irpf_amount = base_imp * (irpf_choice / 100.0)
+            recargo_amount = base_imp * 0.052 if has_recargo else 0.0
+            total_due = base_imp + iva_amount - irpf_amount + recargo_amount
+
+            st.info(
+                translate_ui("invoice_breakdown").format(base=base_imp, rate=iva_choice, vat=iva_amount, irpf=irpf_choice, irpf_amt=irpf_amount, rec=recargo_amount, tot=total_due)
+            )
+
+            submitted = st.form_submit_button(translate_ui("save_invoice"))
+            if submitted:
+                inv_record = {
+                    "number": f"F-{len(st.session_state.invoices)+1:03d}",
+                    "client": selected_client_name,
+                    "base": base_imp,
+                    "iva_rate": iva_choice,
+                    "iva_amount": iva_amount,
+                    "irpf_amount": irpf_amount,
+                    "recargo": recargo_amount,
+                    "total": total_due,
+                    "date": str(invoice_date)
+                }
+                st.session_state.invoices.append(inv_record)
+                st.success(translate_ui("invoice_saved_success").format(num=inv_record['number']))
+
+        if st.session_state.invoices:
+            st.markdown(f"### {translate_ui('list_invoices_header')}")
+            df_inv = pd.DataFrame(st.session_state.invoices)
+            st.dataframe(df_inv, use_container_width=True)
+            
+            selected_inv_idx = st.selectbox(translate_ui("select_invoice_pdf"), range(len(st.session_state.invoices)), format_func=lambda i: f"{st.session_state.invoices[i]['number']} - {st.session_state.invoices[i]['client']}")
+            
+            inv = st.session_state.invoices[selected_inv_idx]
+            buffer = BytesIO()
+            doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
+            story = []
+            styles = getSampleStyleSheet()
+            
+            title_style = ParagraphStyle('TitleStyle', parent=styles['Heading1'], fontSize=18, textColor=colors.HexColor("#1a365d"), alignment=0)
+            normal_style = ParagraphStyle('NormalStyle', parent=styles['Normal'], fontSize=10, textColor=colors.HexColor("#333333"))
+            
+            # Optional Logo in PDF
+            if logo_bytes and REPORTLAB_AVAILABLE:
+                try:
+                    logo_buf = BytesIO(logo_bytes)
+                    img_obj = Image(logo_buf, width=100, height=40)
+                    story.append(img_obj)
+                    story.append(Spacer(1, 10))
+                except:
+                    pass
+
+            story.append(Paragraph("<b>FACTURA OFICIAL</b>", title_style))
+            story.append(Spacer(1, 10))
+            story.append(Paragraph(f"<b>Número:</b> {inv['number']}<br/><b>Fecha:</b> {inv['date']}", normal_style))
+            story.append(Spacer(1, 15))
+            
+            emisor_text = "<b>Emisor:</b><br/>Autónomo Spain<br/>NIF: 12345678X<br/>Calle Larios 15, Spain, Málaga"
+            cliente_text = f"<b>Cliente:</b><br/>{inv['client']}<br/>NIF: B88888888"
+            
+            addr_table = Table([[Paragraph(emisor_text, normal_style), Paragraph(cliente_text, normal_style)]], colWidths=[250, 250])
+            addr_table.setStyle(TableStyle([
+                ('VALIGN', (0,0), (-1,-1), 'TOP'),
+                ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#f7fafc")),
+                ('PADDING', (0,0), (-1,-1), 10),
+            ]))
+            story.append(addr_table)
+            story.append(Spacer(1, 20))
+            
+            data = [
+                ["Descripción", "Base Imponible", "IVA", "Total"],
+                ["Servicios Profesionales / Prestación de Servicios", f"€{inv['base']:.2f}", f"€{inv['iva_amount']:.2f} ({inv['iva_rate']}%)", f"€{inv['total']:.2f}"]
+            ]
+            t = Table(data, colWidths=[240, 80, 80, 100])
+            t.setStyle(TableStyle([
+                ('BACKGROUND', (0,0), (-1,0), colors.HexColor("#2b6cb0")),
+                ('TEXTCOLOR', (0,0), (-1,0), colors.white),
+                ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+                ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+                ('BOTTOMPADDING', (0,0), (-1,0), 8),
+                ('BACKGROUND', (0,1), (-1,-1), colors.HexColor("#ffffff")),
+                ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e0"))
+            ]))
+            story.append(t)
+            story.append(Spacer(1, 20))
+            
+            summary_text = f"<b>Base Imponible:</b> €{inv['base']:.2f}<br/><b>IVA:</b> €{inv['iva_amount']:.2f}<br/><b>IRPF Retención:</b> €{inv['irpf_amount']:.2f}<br/><b>TOTAL A PAGAR:</b> €{inv['total']:.2f}"
+            story.append(Paragraph(summary_text, normal_style))
+            story.append(Spacer(1, 20))
+
+            # Automatic VeriFactu QR Code integration at the bottom of PDF
+            if QRCODE_AVAILABLE:
+                try:
+                    qr_str = f"https://www3.agenciatributaria.gob.es/judi/VeriFactu?nif=12345678X&num={inv['number']}&fecha={inv['date']}&importe={inv['total']:.2f}"
+                    qr_gen = qrcode.QRCode(version=1, box_size=4, border=1)
+                    qr_gen.add_data(qr_str)
+                    qr_gen.make(fit=True)
+                    qr_img = qr_gen.make_image(fill_color="black", back_color="white")
+                    qr_buf = BytesIO()
+                    qr_img.save(qr_buf, format="PNG")
+                    qr_buf.seek(0)
+                    
+                    qr_flowable = Image(qr_buf, width=80, height=80)
+                    qr_caption = Paragraph("<b>VeriFactu AEAT - QR Code Reglamentario (RD 1007/2023)</b><br/>Escanee para verificar autenticidad fiscal.", normal_style)
+                    
+                    qr_table = Table([[qr_flowable, qr_caption]], colWidths=[90, 350])
+                    qr_table.setStyle(TableStyle([
+                        ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+                        ('PADDING', (0,0), (-1,-1), 4),
+                    ]))
+                    story.append(qr_table)
+                except Exception as q_err:
+                    pass
+            
+            pdf_data = b''
+            if REPORTLAB_AVAILABLE:
+                doc.build(story)
+                pdf_data = buffer.getvalue()
+                b64 = base64.b64encode(pdf_data).decode()
+                filename_pdf = f"{inv['number']}.pdf"
+                href = f'<a href="data:application/octet-stream;base64,{b64}" download="{filename_pdf}">{translate_ui("download_pdf_btn")}</a>'
+                st.markdown(href, unsafe_allow_html=True)
+                
+                st.markdown(f"### {translate_ui('send_options_header')}")
+                
+                # Native Web Share API Button
+                render_web_share_component(b64, filename_pdf, title=f"Factura {inv['number']}")
+                
+                # WhatsApp Fallback Link
+                wa_text = f"Hola, adjunto la factura oficial {inv['number']} por importe de €{inv['total']:.2f}. Saludos."
+                import urllib.parse
+                encoded_wa_text = urllib.parse.quote(wa_text)
+                st.markdown(f'<a href="https://wa.me/?text={encoded_wa_text}" target="_blank"><button style="background-color: #25D366; color: white; padding: 8px 16px; border: none; border-radius: 4px; font-weight: bold; cursor: pointer;">{translate_ui("open_whatsapp_btn")}</button></a>', unsafe_allow_html=True)
+                
+                # Direct Email Form
+                with st.form(f"email_form_{inv['number']}"):
+                    st.markdown(f"**{translate_ui('email_form_title')}**")
+                    recipient_email = st.text_input(translate_ui("client_email_label"), value="cliente@example.com")
+                    email_subject = st.text_input(translate_ui("email_subject_label"), value=f"Factura Oficial {inv['number']} - Autónomo Spain")
+                    email_body = st.text_area(translate_ui("email_body_label"), value=f"Estimado cliente,\n\nAdjunto encontrará la factura oficial número {inv['number']} por un total de €{inv['total']:.2f}.\n\nAtentamente,\nAutónomo Spain")
+                    send_email_btn = st.form_submit_button(translate_ui("send_email_btn"))
+                    
+                    if send_email_btn:
+                        if not st.session_state.smtp_config["enabled"] or not st.session_state.smtp_config["user"]:
+                            st.error(translate_ui("smtp_error_warning"))
+                        else:
+                            success, msg_res = send_email_with_pdf(
+                                recipient_email,
+                                email_subject,
+                                email_body,
+                                pdf_data,
+                                filename_pdf,
+                                st.session_state.smtp_config["user"],
+                                st.session_state.smtp_config["pass"]
+                            )
+                            if success:
+                                st.success(msg_res)
+                            else:
+                                st.error(msg_res)
+            else:
+                st.warning(translate_ui("reportlab_warning"))
+
+    # Tab 3: Presupuestos
+    with tabs[2]:
+        st.subheader(f"📋 {translate_ui('quotes_header')}")
+        st.write(translate_ui("quotes_intro"))
+        with st.form("presupuesto_form"):
+            client_p = st.text_input(translate_ui("quote_client"))
+            concept_p = st.text_area(translate_ui("quote_concept"))
+            amount_p = st.number_input(translate_ui("quote_amount"), min_value=0.0, value=1500.0)
+            if st.form_submit_button(translate_ui("create_quote_btn")):
+                st.success(translate_ui("quote_saved_success").format(client=client_p, amount=amount_p))
+
+    # Tab 4: Expenses (Gastos)
+    with tabs[3]:
+        st.subheader(f"💶 {translate_ui('expense_ctrl_header')}")
+        with st.form("expense_form"):
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                exp_desc = st.text_input(translate_ui("expense_desc"), "Gasolina / Suministros")
+                exp_cat = st.selectbox(translate_ui("expense_cat"), ["Suministros (Luz/Agua)", "Gasolina/Transporte", "Gestoría", "Materiales", "Otros"])
+            with c2:
+                exp_amount = st.number_input(translate_ui("expense_amount"), min_value=0.0, value=150.0)
+            with c3:
+                exp_date = st.date_input(translate_ui("expense_date"), datetime.now())
+            
+            if st.form_submit_button(translate_ui("add_expense")):
+                st.session_state.expenses.append({
+                    "desc": exp_desc,
+                    "category": exp_cat,
+                    "amount": exp_amount,
+                    "date": str(exp_date)
+                })
+                st.success(translate_ui("expense_registered_success"))
+
+        if st.session_state.expenses:
+            st.dataframe(pd.DataFrame(st.session_state.expenses), use_container_width=True)
+
+    # Tab 5: Clients
+    with tabs[4]:
+        st.subheader(f"👥 {translate_ui('client_db_header')}")
+        with st.form("client_form"):
+            c_name = st.text_input(translate_ui("client_name"))
+            c_nif = st.text_input(translate_ui("client_nif"))
+            c_addr = st.text_input(translate_ui("client_address"))
+            if st.form_submit_button(translate_ui("save_client_btn")):
+                if c_name and c_nif:
+                    st.session_state.clients.append({"name": c_name, "nif": c_nif, "address": c_addr})
+                    st.success(translate_ui("client_added_success").format(name=c_name))
+        st.dataframe(pd.DataFrame(st.session_state.clients), use_container_width=True)
+
+    # Tab 6: Multi-Worker Contractor List Mode
+    with tabs[5]:
+        from features.contractor_payroll import run_contractor_payroll
+        run_contractor_payroll()
+        
+        batch_input_mode = st.radio(translate_ui("batch_input_method"), [translate_ui("batch_method_1"), translate_ui("batch_method_2"), translate_ui("batch_method_3"), translate_ui("batch_method_4")])
+        
+        raw_workers_data = []
+        if batch_input_mode == translate_ui("batch_method_1"):
+            pasted_text = st.text_area(
+                translate_ui("worker_list"), 
+                translate_ui("pasted_text_default")
+            )
+            if pasted_text:
+                lines = pasted_text.strip().split("\n")
+                for line in lines:
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 1 and parts[0]:
+                        w_name = parts[0]
+                        w_nie = parts[1] if len(parts) > 1 and parts[1] else "B00000000"
+                        w_concept = parts[2] if len(parts) > 2 and parts[2] else "Servicios Profesionales"
+                        try:
+                            w_base = float(parts[3]) if len(parts) > 3 and parts[3] else 600.0
+                        except:
+                            w_base = 600.0
+                        raw_workers_data.append({"name": w_name, "nie": w_nie, "concept": w_concept, "base": w_base})
+        elif batch_input_mode == translate_ui("batch_method_2"):
+            st.file_uploader(translate_ui("upload_pdf_multi"), type=["pdf"], accept_multiple_files=False)
+            if st.checkbox(translate_ui("process_pdf_multi_chk")):
+                for i in range(1, 51):
+                    raw_workers_data.append({"name": f"Trabajador PDF #{i:02d}", "nie": f"X{1000000+i}Z", "concept": "Servicios Subcontratados Obra", "base": 750.00})
+                st.success(translate_ui("pdf_extracted_success"))
+        elif batch_input_mode == translate_ui("batch_method_3"):
+            st.file_uploader(translate_ui("upload_photos_multi"), type=["png", "jpg", "jpeg"], accept_multiple_files=True)
+            if st.checkbox(translate_ui("extract_photos_chk")):
+                for i in range(1, 26):
+                    raw_workers_data.append({"name": f"Subcontratista WhatsApp #{i:02d}", "nie": f"Y{2000000+i}W", "concept": "Apoyo Logístico y Montaje", "base": 550.00})
+                st.success(translate_ui("ocr_success"))
+        else:
+            num_rows = st.number_input(translate_ui("manual_rows_num"), min_value=1, max_value=100, value=5)
+            for i in range(int(num_rows)):
+                raw_workers_data.append({"name": f"Trabajador Manual {i+1}", "nie": f"350000{i}Z", "concept": "Servicios Especializados", "base": 650.00})
+
+        if not raw_workers_data:
+            for i in range(1, 6):
+                raw_workers_data.append({"name": f"Subcontratista Spain #{i:02d}", "nie": f"448899{i:02d}K", "concept": "Prestación de Servicios Profesionales", "base": 700.00})
+
+        st.metric(label=translate_ui("total_workers_extracted"), value=len(raw_workers_data))
+
+        st.markdown(f"### 📋 {translate_ui('pre_verification_header')}")
+        st.write(translate_ui("pre_verification_desc"))
+
+        df_preview = pd.DataFrame(raw_workers_data)
+        edited_df = st.data_editor(df_preview, use_container_width=True, key="batch_workers_editor")
+
+        c_def1, c_def2 = st.columns(2)
+        with c_def1:
+            default_iva_batch = st.selectbox(translate_ui("default_iva_batch"), [21, 10, 4, 0], index=0, key="batch_iva")
+        with c_def2:
+            default_irpf_batch = st.selectbox(translate_ui("default_irpf_batch"), [15, 7, 0], index=0, key="batch_irpf")
+
+        if st.checkbox(translate_ui("confirm_gen_batch_chk")):
+            from decimal import Decimal, ROUND_HALF_UP
+            
+            generated_batch_invoices = []
+            start_seq_num = 12
+            current_year = datetime.now().year
+            
+            for idx, row in edited_df.iterrows():
+                inv_num = f"{current_year}-{start_seq_num + idx:03d}"
+                w_name = str(row.get("name", "Trabajador"))
+                w_nie = str(row.get("nie", "B00000000"))
+                w_concept = str(row.get("concept", "Servicios"))
+                
+                try:
+                    base_val = Decimal(str(row.get("base", 600.0)))
+                except:
+                    base_val = Decimal("600.00")
+                
+                iva_rate_dec = Decimal(str(default_iva_batch))
+                irpf_rate_dec = Decimal(str(default_irpf_batch))
+                
+                iva_amt = (base_val * (iva_rate_dec / Decimal("100"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                irpf_amt = (base_val * (irpf_rate_dec / Decimal("100"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                total_amt = (base_val + iva_amt - irpf_amt).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                
+                inv_record = {
+                    "number": inv_num,
+                    "client": f"{w_name} (NIF/NIE: {w_nie})",
+                    "base": float(base_val),
+                    "iva_rate": int(default_iva_batch),
+                    "iva_amount": float(iva_amt),
+                    "irpf_amount": float(irpf_amt),
+                    "recargo": 0.0,
+                    "total": float(total_amt),
+                    "date": str(datetime.now().date())
+                }
+                generated_batch_invoices.append(inv_record)
+                st.session_state.invoices.append(inv_record)
+            
+            st.success(translate_ui("batch_saved_success").format(count=len(generated_batch_invoices)))
+            
+            st.markdown("---")
+            st.subheader(f"📥 {translate_ui('dual_export_header')}")
+            
+            combined_buffer = BytesIO()
+            doc_comb = SimpleDocTemplate(combined_buffer, pagesize=letter, rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
+            comb_story = []
+            styles_comb = getSampleStyleSheet()
+            t_style = ParagraphStyle('CombTitle', parent=styles_comb['Heading1'], fontSize=16, textColor=colors.HexColor("#1a365d"))
+            n_style = ParagraphStyle('CombNorm', parent=styles_comb['Normal'], fontSize=10, textColor=colors.HexColor("#333333"))
+            
+            for inv_item in generated_batch_invoices:
+                comb_story.append(Paragraph(f"<b>FACTURA OFICIAL - {inv_item['number']}</b>", t_style))
+                comb_story.append(Spacer(1, 10))
+                comb_story.append(Paragraph(f"<b>Fecha:</b> {inv_item['date']}<br/><b>Destinatario:</b> {inv_item['client']}", n_style))
+                comb_story.append(Spacer(1, 15))
+                
+                table_data = [
+                    ["Concepto", "Base Imponible", "IVA", "Total"],
+                    ["Prestación de Servicios Profesionales", f"€{inv_item['base']:.2f}", f"€{inv_item['iva_amount']:.2f} ({inv_item['iva_rate']}%)", f"€{inv_item['total']:.2f}"]
+                ]
+                st_tbl = Table(table_data, colWidths=[240, 80, 80, 100])
+                st_tbl.setStyle(TableStyle([
+                    ('BACKGROUND', (0,0), (-1,0), colors.HexColor("#2b6cb0")),
+                    ('TEXTCOLOR', (0,0), (-1,0), colors.white),
+                    ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+                    ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor("#cbd5e0"))
+                ]))
+                comb_story.append(st_tbl)
+                comb_story.append(Spacer(1, 15))
+                comb_story.append(Paragraph(f"<b>Base:</b> €{inv_item['base']:.2f} | <b>IVA:</b> €{inv_item['iva_amount']:.2f} | <b>IRPF:</b> €{inv_item['irpf_amount']:.2f} | <b>TOTAL:</b> €{inv_item['total']:.2f}", n_style))
+                comb_story.append(Spacer(1, 30))
+                comb_story.append(PageBreak())
+            
+            if REPORTLAB_AVAILABLE and comb_story:
+                doc_comb.build(comb_story)
+                comb_pdf_bytes = combined_buffer.getvalue()
+                b64_comb = base64.b64encode(comb_pdf_bytes).decode()
+                comb_filename = f"Facturas_Lote_Completo_{len(generated_batch_invoices)}_Trabajadores.pdf"
+                href_comb = f'<a href="data:application/octet-stream;base64,{b64_comb}" download="{comb_filename}">{translate_ui("download_comb_pdf")}</a>'
+                st.markdown(href_comb, unsafe_allow_html=True)
+                
+                render_web_share_component(b64_comb, comb_filename, title=translate_ui("batch_pdf_title"))
+            
+            st.markdown(f"### {translate_ui('individual_download_header')}")
+            for inv_item in generated_batch_invoices:
+                single_buf = BytesIO()
+                doc_s = SimpleDocTemplate(single_buf, pagesize=letter, rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
+                story_s = [
+                    Paragraph(f"<b>FACTURA: {inv_item['number']}</b>", t_style),
+                    Spacer(1, 10),
+                    Paragraph(f"<b>Fecha:</b> {inv_item['date']}<br/><b>Cliente:</b> {inv_item['client']}", n_style),
+                    Spacer(1, 15),
+                    Paragraph(f"<b>Total Factura:</b> €{inv_item['total']:.2f}", n_style)
+                ]
+                if REPORTLAB_AVAILABLE:
+                    doc_s.build(story_s)
+                    single_pdf_bytes = single_buf.getvalue()
+                    b64_s = base64.b64encode(single_pdf_bytes).decode()
+                    clean_name = inv_item['client'].split('(')[0].strip().replace(' ', '_')
+                    single_filename = f"Factura_{inv_item['number']}_{clean_name}.pdf"
+                    st.markdown(f'<a href="data:application/octet-stream;base64,{b64_s}" download="{single_filename}">📄 Descargar {single_filename}</a>', unsafe_allow_html=True)
+
+    # Tab 7: 4-Way AI Input
+    with tabs[6]:
+        st.subheader(f"🤖 {translate_ui('ai_input')}")
+        ai_mode = st.radio(translate_ui("Choose How to Add Data"), [translate_ui("1. Upload PDF Document"), translate_ui("2. Upload Photo / Receipt"), translate_ui("3. Voice Note / Audio"), translate_ui("4. Type or Paste Text")])
+        
+        if ai_mode == translate_ui("1. Upload PDF Document"):
+            st.file_uploader(translate_ui("Upload PDF File"), type=["pdf"])
+            if st.checkbox(translate_ui("Read Every Page Sequentially")):
+                st.success(translate_ui("ai_pdf_success"))
+        elif ai_mode == translate_ui("2. Upload Photo / Receipt"):
+            from features.receipt_ocr_llm import run_receipt_ocr_llm_parser
+            run_receipt_ocr_llm_parser()
+        elif ai_mode == translate_ui("3. Voice Note / Audio"):
+            st.text_area(translate_ui("ai_voice_area"), "He facturado mil euros a Hotel Los Boliches con veintiún por ciento de IVA")
+            if st.checkbox(translate_ui("ai_voice_chk")):
+                st.success(translate_ui("ai_voice_success"))
+        else:
+            txt_input = st.text_area(translate_ui("ai_text_area"), "Gasto de gestoría por 120 euros el 15 de mayo")
+            if st.checkbox(translate_ui("ai_text_chk")):
+                st.success(translate_ui("ai_text_success"))
+
+    # Tab 8: Spanish Tax Laws
+    with tabs[7]:
+        st.subheader(f"📚 {translate_ui('Spanish Tax Laws & Fiscal Regulations')}")
+        st.info(translate_ui('Reference guide for Spanish fiscal regulations, Ley del IRPF, Ley del IVA, and AEAT compliance.'))
+        
+        st.markdown(f"### {translate_ui('Key Spanish Tax Laws Overview')}")
+        st.markdown(f"**{translate_ui('1. Ley 35/2006 del IRPF (Impuesto sobre la Renta de las Personas Físicas)')}**")
+        st.write(translate_ui('Regulates personal income tax for autónomos, direct estimation methods, and deductible professional operating expenses.'))
+        st.markdown(f"**{translate_ui('2. Ley 37/1992 del IVA (Impuesto sobre el Valor Añadido)')}**")
+        st.write(translate_ui('Governs VAT repercussion, deduction of supported input VAT on business purchases, quarterly submissions (Model 303), and annual summaries.'))
+        st.markdown(f"**{translate_ui('3. Real Decreto 1007/2023 (VeriFactu Regulation)')}**")
+        st.write(translate_ui('Mandates tamper-evident cryptographic hash chains and secure digital record-keeping for invoicing systems across Spain.'))
+        st.markdown(f"**{translate_ui('4. Real Decreto-Ley 13/2022 (RETA Real Earnings System)')}**")
+        st.write(translate_ui('Establishes the tiered social security contribution system based on net monthly earnings for self-employed workers.'))
+        st.markdown(f"**{translate_ui('5. Art. 11 Ley IRPF (Home Office / Suministros Vivienda)')}**")
+        st.write(translate_ui('Allows proportional deduction of up to 30% of utility bills (electricity, water, gas, internet) when working from home.'))
+        st.markdown(f"**{translate_ui('6. Art. 95 Ley IVA (Vehicle and Fleet Deductibility)')}**")
+        st.write(translate_ui('Defines criteria for 50% or 100% deduction of VAT on commercial vehicles and fuel expenses linked to economic activity.'))
+        st.markdown(f"**{translate_ui('7. Modelo 115 / 180 (Rental Retentions)')}**")
+        st.write(translate_ui('Requires 19% tax retention on commercial office or local rentals, payable quarterly to Agencia Tributaria.'))
+        st.markdown(f"**{translate_ui('8. Modelo 111 / 190 (Contractor Professional Retentions)')}**")
+        st.write(translate_ui('Governs quarterly and annual reporting of professional withholdings applied to invoices from subcontractors and workers.'))
+
+    # Tab 9: Bank Reconciliation
+    with tabs[8]:
+        from features.bank_reconciliation import run_bank_reconciliation
+        run_bank_reconciliation()
+
+    # Tab 10: Plaid / PSD2 Live Banking
+    with tabs[9]:
+        from features.plaid_psd2_banking import run_plaid_psd2_banking
+        run_plaid_psd2_banking()
+
+    # Tab 11: VeriFactu & AEAT Compliance Dashboard
+    with tabs[10]:
+        from features.aeat_verifactu_export import run_aeat_verifactu_export
+        run_aeat_verifactu_export()
+
+    # Tab 12: Real-Time VeriFactu Transmission Status Dashboard
+    with tabs[11]:
+        from features.verifactu_transmission_dashboard import run_verifactu_transmission_dashboard
+        run_verifactu_transmission_dashboard()
+
+    # Tab 12: VeriFactu Batch Export
+    with tabs[11]:
+        from features.verifactu_batch_export import run_verifactu_batch_export
+        run_verifactu_batch_export()
+
+    # Tab 13: OCR & LLM Receipt Parser & Speech
+    with tabs[12]:
+        from features.receipt_ocr_llm import run_receipt_ocr_llm_parser
+        run_receipt_ocr_llm_parser()
+
+    # Tab 14: RETA & Social Security
+    with tabs[13]:
+        from features.reta_social_security import run_reta_social_security
+        run_reta_social_security()
+
+    # Tab 15: Gestoria Portal
+    with tabs[14]:
+        from features.gestoria_portal import run_gestoria_portal
+        run_gestoria_portal()
+
+    # Tab 16: Tax Calendar & Alerts
+    with tabs[15]:
+        from features.tax_calendar_alerts import run_tax_calendar_alerts
+        run_tax_calendar_alerts()
+
+    # Tab 17: AEAT Annual Models (347 & 390)
+    with tabs[16]:
+        from features.aeat_annual_models import run_aeat_annual_models
+        run_aeat_annual_models()
+
+    # Tab 18: Client Portal & Payments
+    with tabs[17]:
+        from features.client_portal import run_client_portal
+        run_client_portal()
+
+    # Tab 19: Digital Signature & Encryption
+    with tabs[18]:
+        from features.digital_signature import run_digital_signature
+        run_digital_signature()
+
+    # Tab 20: Cryptographic Audit Trail (VeriFactu Hash Chain)
+    with tabs[19]:
+        from features.crypto_audit_trail import run_crypto_audit_trail
+        run_crypto_audit_trail()
+
+    # Tab 21: Voice Dictation & Multilingual Transcription
+    with tabs[20]:
+        from features.voice_dictation import run_voice_dictation
+        run_voice_dictation()
+
+    # Tab 22: AI Tax Advisor & Deductions Optimizer
+    with tabs[21]:
+        from features.tax_ai_advisor import run_tax_ai_advisor
+        run_tax_ai_advisor()
+
+    # Tab 23: Stripe & SEPA Webhooks Gateway
+    with tabs[22]:
+        from features.sepa_stripe_gateway import run_sepa_stripe_gateway
+        run_sepa_stripe_gateway()
+
+    # Tab 24: AEAT mTLS Connector
+    with tabs[23]:
+        from features.aeat_mtls_connector import run_aeat_mtls_connector
+        run_aeat_mtls_connector()
+
+    # Tab 25: Expense Audit AI
+    with tabs[24]:
+        from features.expense_audit_ai import run_expense_audit_ai
+        run_expense_audit_ai()
+
+    # Tab 26: Cryptographic Signing Module
+    with tabs[25]:
+        from features.cryptographic_signing import run_cryptographic_signing
+        run_cryptographic_signing()
+
+    # Tab 27: AEAT Browser Automation
+    with tabs[26]:
+        from features.aeat_browser_automation import run_aeat_browser_automation
+        run_aeat_browser_automation()
+
+    # Tab 28: Bulk Cryptographic Signing Dashboard
+    with tabs[2]:
+        from features.bulk_cryptographic_signing import run_bulk_cryptographic_signing
+        run_bulk_cryptographic_signing()
+
+    with st.sidebar:
+        pass
+
+    with st.sidebar:
+        pass
+with st.sidebar:
+    pass

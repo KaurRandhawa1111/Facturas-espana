@@ -1,0 +1,2 @@
+from features.aeat_verifactu_export import run_aeat_verifactu_export
+run_aeat_verifactu_export()

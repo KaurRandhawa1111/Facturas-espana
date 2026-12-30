@@ -1,0 +1,2 @@
+from features.aeat_mtls_connector import run_aeat_mtls_connector
+run_aeat_mtls_connector()

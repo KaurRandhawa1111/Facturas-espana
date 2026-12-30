@@ -1,0 +1,2 @@
+from features.verifactu_batch_export import run_verifactu_batch_export
+run_verifactu_batch_export()

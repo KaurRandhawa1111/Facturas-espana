@@ -1,0 +1,2 @@
+from features.aeat_annual_models import run_aeat_annual_models
+run_aeat_annual_models()

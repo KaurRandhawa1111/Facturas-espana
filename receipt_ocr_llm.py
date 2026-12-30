@@ -1,0 +1,2 @@
+from features.receipt_ocr_llm import run_receipt_ocr_llm
+run_receipt_ocr_llm()

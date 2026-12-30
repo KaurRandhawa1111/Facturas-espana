@@ -1,0 +1,2 @@
+from features.reta_social_security import run_reta_social_security
+run_reta_social_security()

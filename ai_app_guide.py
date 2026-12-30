@@ -1,0 +1,2 @@
+from features.ai_app_guide import run_ai_app_guide
+run_ai_app_guide()

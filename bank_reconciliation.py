@@ -1,0 +1,2 @@
+from features.bank_reconciliation import run_bank_reconciliation
+run_bank_reconciliation()

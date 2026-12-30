@@ -1,0 +1,8 @@
+streamlit
+openpyxl
+reportlab
+qrcode
+pillow
+pandas
+google-genai
+requests

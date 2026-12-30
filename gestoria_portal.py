@@ -1,0 +1,2 @@
+from features.gestoria_portal import run_gestoria_portal
+run_gestoria_portal()

@@ -1,0 +1,2 @@
+from features.tax_calendar_alerts import run_tax_calendar_alerts
+run_tax_calendar_alerts()

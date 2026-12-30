@@ -1,0 +1,2 @@
+from features.digital_signature import run_digital_signature
+run_digital_signature()

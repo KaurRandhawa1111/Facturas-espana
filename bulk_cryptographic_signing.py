@@ -1,0 +1,2 @@
+from features.bulk_cryptographic_signing import run_bulk_cryptographic_signing
+run_bulk_cryptographic_signing()

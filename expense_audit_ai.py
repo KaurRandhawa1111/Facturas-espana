@@ -1,0 +1,2 @@
+from features.expense_audit_ai import run_expense_audit_ai
+run_expense_audit_ai()

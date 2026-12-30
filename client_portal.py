@@ -1,0 +1,2 @@
+from features.client_portal import run_client_portal
+run_client_portal()
